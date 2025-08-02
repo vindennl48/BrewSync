@@ -1,0 +1,254 @@
+#!/bin/bash
+
+# ==============================================================================
+# BrewSync - A wrapper for Homebrew to sync system state with a config file.
+# ==============================================================================
+
+set -euo pipefail
+
+# --- Globals and Constants ---
+# Use XDG Base Directory Specification for config files
+SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
+MODULES_DIR="${SCRIPT_DIR}/modules"
+CONFIG_FILE="${HOME}/packages.conf"
+MODULE_STATE_FILE="${HOME}/modules.state"
+
+readonly PACKAGES_TO_IGNORE=(
+  # List of packages to ignore from the config file
+)
+
+# --- Formatting ---
+C_BLUE='\033[1;34m'
+C_GREEN='\033[1;32m'
+C_RED='\033[1;31m'
+C_YELLOW='\033[1;33m'
+C_NC='\033[0m'
+
+# --- Functions ---
+
+info() {
+  echo -e "${C_BLUE}==>${C_NC} ${C_GREEN}$1${C_NC}"
+}
+
+error() {
+  echo -e "${C_RED}ERROR:${C_NC} $1" >&2
+}
+
+warn() {
+  echo -e "${C_YELLOW}WARNING:${C_NC} $1"
+}
+
+# Creates a default configuration file populated with currently installed packages.
+create_config_file() {
+  info "Creating a new configuration at ${CONFIG_FILE}"
+  warn "Populating with currently installed Homebrew packages..."
+
+  mkdir -p "$MODULES_DIR"
+  touch "${MODULE_STATE_FILE}"
+
+  cat <<'EOF' >"${CONFIG_FILE}"
+# ==========================================================
+# My macOS System - Maintained Homebrew Packages & Modules
+#
+# This file lists all packages, casks, and modules that should be
+# installed and configured on the system.
+# THIS FILE IS SOURCED AS A BASH SCRIPT.
+#
+# - Lines starting with # and blank lines are ignored in spirit,
+#   but technically this is a bash script.
+# - Do NOT list dependencies here; Homebrew handles those.
+# ==========================================================
+
+# --- An array of standard Homebrew packages (formulae) ---
+formulae=(
+EOF
+
+  # Dynamically append the list of currently installed formulae into the array
+  brew leaves | sed 's/^/  /' >>"${CONFIG_FILE}" || true
+  cat <<'EOF' >>"${CONFIG_FILE}"
+)
+
+# --- An array of GUI applications (casks) ---
+casks=(
+EOF
+
+  brew list --cask | sed 's/^/  /' >>"${CONFIG_FILE}" || true
+  cat <<'EOF' >>"${CONFIG_FILE}"
+)
+
+# --- An array of custom modules to execute ---
+# Users can create their own custom modules in the modules directory next to
+# where brewsync.sh is located
+desired_modules=(
+  # install_cowsay
+)
+EOF
+}
+
+# Syncs the state of modules, running install/uninstall functions as needed.
+sync_modules() {
+  info "Syncing module states..."
+  touch "${MODULE_STATE_FILE}" # Ensure the state file exists
+
+  local installed_modules=()
+  if [[ -s "${MODULE_STATE_FILE}" ]]; then
+    while IFS= read -r line; do
+      # The check for -n "$line" ensures we don't add blank lines to the array
+      if [[ -n "$line" ]]; then
+        installed_modules+=("$line")
+      fi
+    done < "${MODULE_STATE_FILE}"
+  fi
+
+  # --- Uninstall Modules ---
+  # Modules that are in the state file but NOT in the config's desired_modules list.
+  local current_installed=()
+  for module_name in "${installed_modules[@]:-}"; do
+    [[ -z "$module_name" ]] && continue
+
+    if ! [[ " ${desired_modules[*]:-} " =~ " $module_name " ]]; then
+      info "--- Module '${module_name}' removed from config, running uninstall function ---"
+      local module_path="${MODULES_DIR}/${module_name}.sh"
+      if [[ -f "$module_path" ]]; then
+        source "$module_path"
+        if [[ $(type -t uninstall) == "function" ]]; then
+          uninstall
+        else
+          warn "Module '${module_name}' has no uninstall function. Skipping."
+        fi
+      else
+        warn "Cannot find module file for '${module_name}' to run uninstall. Skipping."
+      fi
+    else
+      current_installed+=("$module_name")
+    fi
+  done
+
+  local final_installed=()
+  for module_name in "${desired_modules[@]:-}"; do
+    [[ -z "$module_name" ]] && continue
+
+    if ! [[ " ${current_installed[*]:-} " =~ " ${module_name} " ]]; then
+      info "--- New module '${module_name}' detected, running install function ---"
+      local module_path="${MODULES_DIR}/${module_name}.sh"
+      if [[ -f "$module_path" ]]; then
+        source "$module_path"
+        if [[ $(type -t install) == "function" ]]; then
+          install
+        else
+          warn "Module '${module_name}' has no install function. Skipping."
+        fi
+        final_installed+=("$module_name")
+      else
+        error "Module '${module_name}' is desired but not found at '${module_path}'"
+        read -p "Press Enter to continue..."
+      fi
+    else
+      final_installed+=("$module_name")
+    fi
+  done
+
+  # --- Update State File ---
+  info "Updating module state file..."
+  printf "%s\n" "${final_installed[@]:-}" > "${MODULE_STATE_FILE}"
+}
+
+update_system() {
+  info "Updating Homebrew and upgrading packages..."
+  brew update && brew upgrade
+}
+
+sync_package_list() {
+  local list_name="$1"; local install_cmd="$2"; local list_cmd="$3"; local uninstall_cmd="$4"; shift 4
+  local desired_packages=("$@")
+  info "Syncing ${list_name}..."
+
+  local installed_packages=()
+  while IFS= read -r line; do
+      # Ensure we don't add empty lines to the array
+      if [[ -n "$line" ]]; then
+          installed_packages+=("$line")
+      fi
+  done < <(eval "$list_cmd")
+  # IFS=$'\n' read -r -d '' -a installed_packages <<< "$(printf "%s\n" $(eval "$list_cmd") | grep .)"
+
+  local packages_to_install=()
+  for pkg in "${desired_packages[@]:-}"; do
+    [[ -z "$pkg" ]] && continue
+
+    if ! [[ " ${installed_packages[*]:-} " =~ " ${pkg} " ]]; then
+      packages_to_install+=("$pkg")
+    fi
+  done
+  if [[ ${#packages_to_install[@]:-} -gt 0 ]]; then
+    info "Installing ${list_name}: ${packages_to_install[*]:-}"
+    eval "$install_cmd" "${packages_to_install[@]:-}"
+  else
+    info "All desired ${list_name} are already installed."
+  fi
+  local packages_to_remove=()
+  for pkg in "${installed_packages[@]:-}"; do
+    [[ -z "$pkg" ]] && continue
+
+    if ! [[ " ${desired_packages[*]:-} " =~ " ${pkg} " ]] && ! [[ " ${PACKAGES_TO_IGNORE[*]:-} " =~ " ${pkg} " ]]; then
+      packages_to_remove+=("$pkg")
+    fi
+  done
+  if [[ ${#packages_to_remove[@]:-} -gt 0 ]]; then
+    warn "The following ${list_name} will be REMOVED: ${packages_to_remove[*]:-}"
+    read -p "Do you want to proceed with removal? (y/N) " -n 1 -r; echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+      eval "$uninstall_cmd" "${packages_to_remove[@]:-}"
+      info "Running brew autoremove to clean up dependencies..."
+      brew autoremove
+    fi
+  else
+    info "No orphaned ${list_name} to remove."
+  fi
+}
+
+# --- Main Execution ---
+main() {
+  if [[ ! -f "$CONFIG_FILE" ]]; then
+    create_config_file
+    info "A new config file has been created at ${CONFIG_FILE}"
+    warn "Please review the file and run BrewSync again to apply."
+    exit 0
+  fi
+
+  update_system
+  
+  info "Reading configuration from ${CONFIG_FILE}"
+  source "$CONFIG_FILE"
+
+  # Now, aggregate all packages from the main config and desired modules
+  local combined_formulae=("${formulae[@]:-}")
+  local combined_casks=("${casks[@]:-}")
+
+  for module_name in "${desired_modules[@]:-}"; do
+    [[ -z "$module_name" ]] && continue
+
+    local module_path="${MODULES_DIR}/${module_name}.sh"
+    if [[ -f "$module_path" ]]; then
+      source "$module_path"
+      if declare -p formulae &>/dev/null; then
+          combined_formulae+=("${formulae[@]:-}")
+      fi
+      if declare -p casks &>/dev/null; then
+          combined_casks+=("${casks[@]:-}")
+      fi
+    fi
+  done
+
+  info "Syncing Formulae.."
+  sync_package_list "Formulae" "brew install" "brew leaves" "brew uninstall" "${combined_formulae[@]:-}"
+
+  info "Syncing Casks.."
+  sync_package_list "Casks" "brew install --cask" "brew list --cask" "brew uninstall --cask" "${combined_casks[@]:-}"
+
+  sync_modules
+
+  info "BrewSync complete!"
+}
+
+main "$@"
