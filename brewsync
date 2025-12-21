@@ -209,6 +209,12 @@ sync_package_list() {
 
 # --- Main Execution ---
 main() {
+  # make sure brewsync is linked in $PATH
+  if [ ! -L "/usr/local/bin/brewsync" ]; then
+    info "Linking brewsync to /usr/local/bin"
+    sudo ln -s "${SCRIPT_DIR}/brewsync" /usr/local/bin/brewsync
+  fi
+
   if [[ ! -f "$CONFIG_FILE" ]]; then
     create_config_file
     info "A new config file has been created at ${CONFIG_FILE}"
